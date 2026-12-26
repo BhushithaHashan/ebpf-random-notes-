@@ -1,0 +1,40 @@
+somethings work a bit differently in BPF_MAP_TYPE_RINGBUF than in older eBPF buffers!
+
+1. Does it overwrite old entries when full?
+
+No,it drops the new event instead.
+Unlike the older BPF_MAP_TYPE_PERF_EVENT_ARRAY (which had per-CPU ring buffers), BPF_MAP_TYPE_RINGBUF is a single shared buffer across all CPUs, and it acts as a strict FIFO queue.
+• It maintains two positions: a consumer position (where user space has read up to) and a producer position (where the kernel is writing).
+• If user space falls behind and the producer catches up to the consumer, the buffer is full.
+• When bpf_ringbuf_reserve(&rb, sizeof(*e), 0) runs, it sees there isn't enough free space and returns NULL (0).
+• Your code checks if (!e) return 0;, which cleanly drops the new event rather than corrupting or overwriting unread data that user space might currently be reading.
+
+2. Don't we need a lock if multiple cores share the maps?
+
+Both maps handle multi-core safety without you writing a single lock, using two completely different tricks:
+• For rb (The Shared Ring Buffer):
+Because BPF_MAP_TYPE_RINGBUF is shared across all cores, two CPUs can call bpf_ringbuf_reserve() at the exact same nanosecond. Inside the kernel, bpf_ringbuf_reserve() uses an internal spinlock (or lockless atomic compare-and-exchange depending on kernel version) just long enough to bump the producer offset and hand each CPU its own private slice of memory. Once reserved, CPU 0 and CPU 1 write to different memory addresses with zero contention.
+• For counts (BPF_MAP_TYPE_PERCPU_ARRAY):
+There is no sharing at all at runtime. Even though you declared max_entries = 1, the kernel actually allocates 1 × Number_of_CPU_Cores slots in memory.
+	• When CPU 0 calls bpf_map_lookup_elem(&counts, &zero), the kernel secretly hands it a pointer to CPU 0's private slot.
+	• When CPU 1 calls it at the same time, it gets CPU 1's private slot.
+	• Because an eBPF program cannot be preempted by another task on the same CPU core while running, *cnt += 1 is 100% lock-free and race-free. (When user space reads counts later, it receives an array of values—one per core—and sums them up).
+
+---
+The kernel silently uses the current CPU ID under the hood to index into counts, and the kernel itself holds an internal lock inside bpf_ringbuf_reserve().
+
+1. How the CPU ID selects the slot (and avoids cache fighting)
+
+You don't write any CPU ID logic yourself—the kernel's bpf_map_lookup_elem() implementation does it for you automatically when the map type is BPF_MAP_TYPE_PERCPU_ARRAY.
+• Under the hood, the kernel checks smp_processor_id() (the hardware ID of whichever core is currently executing your eBPF instructions) and uses that to compute the memory offset for that core's private slot.
+• Why this matters for CPU caches: Even though RAM is shared across all cores, each core has its own L1/L2 cache. The kernel aligns each core's slot in a PERCPU map to separate cache lines (typically 64 bytes apart). Because CPU 0 only touches its cache line and CPU 1 only touches its own, the cores never trigger cache-line bouncing (MESI invalidations) across the interconnect.
+
+2. Where the kernel's internal lock actually lives
+
+' Something has to lock when multiple cores write to a shared ring buffer. You don't write the lock, because the kernel's bpf_ringbuf_reserve() helper acquires an internal spinlock (rb->spinlock) for you.
+Here is the exact lifecycle of that lock during a single event:
+1. Acquire (bpf_ringbuf_reserve): CPU 0 and CPU 1 call bpf_ringbuf_reserve() at the exact same time. CPU 0 grabs rb->spinlock. CPU 1 spins and waits.
+2. Claim & Release: CPU 0 checks if space is free, advances producer_pos by sizeof(struct event) (plus an 8-byte header), and immediately releases rb->spinlock. This takes only a few nanoseconds.
+3. Parallel Copy: CPU 0 now owns bytes 0..151 and CPU 1 grabs the lock, claims bytes 152..303, and releases it. Both cores now copy comm and filename into their own slices of the ring buffer completely in parallel without holding any lock.
+4. Commit (bpf_ringbuf_submit): When each core finishes writing its data, it sets a "ready" bit in its 8-byte record header using an atomic operation—again, no lock needed.
+(Note: In newer Linux kernels, even that brief spinlock in step 1–2 was optimized further using atomic compare-and-exchange loops in many paths, though rb->spinlock still exists as a fallback when contention spikes.)
